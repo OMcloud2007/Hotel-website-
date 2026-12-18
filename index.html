@@ -286,30 +286,45 @@ async function registerStaff(){
     err.textContent=friendly[code]||e.message||"Registration failed. Please try again.";
   }finally{btn.disabled=false;btn.textContent="Register first";}
 }
+async function readStaffRecord(uid){
+  // Read the exact Realtime Database path used by Firebase: staff/<Auth UID>.
+  // This avoids relying on the Firestore-compatibility adapter for staff access checks.
+  const snap=await firebase.database().ref("staff").child(uid).once("value");
+  return snap.exists()?snap.val():null;
+}
 async function submitLogin(){
   const err=document.getElementById("loginErr"),email=document.getElementById("loginEmail").value.trim().toLowerCase(),pass=document.getElementById("loginPass").value;
   if(!auth||!db){err.textContent="Firebase is not ready. Reload the page and check your connection.";return;}
   if(!firebaseConfigured){err.textContent="Firebase config missing. Add your Firebase Web App config in index.html.";return;}
   if(!email||!pass){err.textContent="Enter staff email and password.";return;}
+  const loginBtn=document.getElementById("loginSubmitBtn");
+  loginBtn.disabled=true;loginBtn.textContent="Checking…";err.textContent="";
   try{
     const credential=await auth.signInWithEmailAndPassword(email,pass);
-    const staffSnap=await db.collection("staff").doc(credential.user.uid).get();
-    if(!staffSnap.exists||!["owner","kitchen"].includes(staffSnap.data().role)){
-      const pending=staffSnap.exists&&staffSnap.data().role==="pending";
-      await auth.signOut();err.textContent=pending?"Your registration is waiting for owner approval.":"This account has no staff access. Ask the owner to approve your staff account.";return;
+    const uid=credential.user.uid;
+    const staffData=await readStaffRecord(uid);
+    const staffRoleValue=String(staffData?.role||"").trim().toLowerCase();
+    if(!staffData||!["owner","kitchen"].includes(staffRoleValue)){
+      const pending=staffRoleValue==="pending";
+      await auth.signOut();
+      err.textContent=pending
+        ?"Your registration is waiting for owner approval."
+        :"No approved staff role was found for this signed-in account (UID: "+uid+"). In Firebase, open staff → this exact UID → set role value to owner, then reload and log in again.";
+      return;
     }
-    role=staffSnap.data().role;
-    if(pendingPanel==="owner"&&role!=="owner"){await auth.signOut();role="";err.textContent="Owner access required.";return;}
+    role=staffRoleValue;
+    if(pendingPanel==="owner"&&role!=="owner"){await auth.signOut();role="";err.textContent="Owner access required. This account's role is "+role+".";return;}
     if(pendingPanel==="kitchen"&&!["owner","kitchen"].includes(role)){await auth.signOut();role="";err.textContent="Kitchen access required.";return;}
     updateAuthUI();const go=pendingPanel;closeLogin();showPanel(go);
   }catch(e){err.textContent=e.message||"Login failed.";}
+  finally{loginBtn.disabled=false;loginBtn.textContent="Login";}
 }
 async function logout(){if(auth)await auth.signOut();role="";updateAuthUI();showPanel("customer");}
 if(auth){
   auth.onAuthStateChanged(async user=>{
     role="";
     if(user){
-      try{const snap=await db.collection("staff").doc(user.uid).get();if(snap.exists)role=snap.data().role||"";}catch(e){console.error(e);}
+      try{const staffData=await readStaffRecord(user.uid);role=String(staffData?.role||"").trim().toLowerCase();}catch(e){console.error("Staff role lookup failed:",e);}
     }
     updateAuthUI();
     if(role)startStaffRealtime();else{staffUnsubscribers.forEach(fn=>fn());staffUnsubscribers=[];orders=[];}
