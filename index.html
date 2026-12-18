@@ -238,19 +238,57 @@ function openLogin(id){
 }
 function closeLogin(){document.getElementById("loginModal").classList.remove("show");pendingPanel="";}
 async function registerStaff(){
-  const err=document.getElementById("loginErr"),email=document.getElementById("loginEmail").value.trim(),pass=document.getElementById("loginPass").value;
-  if(!firebaseConfigured){err.textContent="Firebase config missing. Add your Firebase Web App config in index.html.";return;}
-  if(!email||!pass){err.textContent="Enter your email and choose a password.";return;}
+  const err=document.getElementById("loginErr");
+  const btn=document.getElementById("registerBtn");
+  const email=document.getElementById("loginEmail").value.trim().toLowerCase();
+  const pass=document.getElementById("loginPass").value;
+  if(!firebaseConfigured||!auth||!db){err.textContent="Firebase is not ready. Check the Firebase configuration and reload this page.";return;}
+  if(!email){err.textContent="Enter your email address.";return;}
+  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){err.textContent="Enter a valid email address.";return;}
+  if(!pass){err.textContent="Choose a password.";return;}
   if(pass.length<6){err.textContent="Password must be at least 6 characters.";return;}
+  if(!["owner","kitchen"].includes(pendingPanel)){err.textContent="Open Owner or Kitchen login first, then register.";return;}
+  btn.disabled=true;btn.textContent="Creating account…";err.textContent="";
+  let user=null;
   try{
-    const credential=await auth.createUserWithEmailAndPassword(email,pass);
-    await db.collection("staff").doc(credential.user.uid).set({email,role:"pending",requestedRole:pendingPanel,createdAt:Date.now()});
+    try{
+      const credential=await auth.createUserWithEmailAndPassword(email,pass);
+      user=credential.user;
+    }catch(createError){
+      // Recover accounts created earlier when the staff-record write failed.
+      if(createError.code==="auth/email-already-in-use"){
+        const credential=await auth.signInWithEmailAndPassword(email,pass);
+        user=credential.user;
+      }else{throw createError;}
+    }
+    const staffRef=db.collection("staff").doc(user.uid);
+    const existing=await staffRef.get();
+    if(existing.exists){
+      await auth.signOut();
+      const existingRole=existing.data().role||"pending";
+      err.textContent=existingRole==="pending"?"This account is already registered and is waiting for owner approval.":"This account is already registered. Use Login instead.";
+      return;
+    }
+    await staffRef.set({email,role:"pending",requestedRole:pendingPanel,createdAt:Date.now()});
     await auth.signOut();
-    err.textContent="Registration submitted. Your requested "+(pendingPanel==="owner"?"Owner":"Kitchen")+" access is pending approval. Login after the owner approves your account.";
-  }catch(e){err.textContent=e.message||"Registration failed.";}
+    err.textContent="Account created successfully. Access is pending owner approval. The first owner account must be approved manually in Firebase Realtime Database (staff → your UID → role = owner). After that, log in.";
+  }catch(e){
+    if(auth.currentUser){try{await auth.signOut();}catch(signOutError){console.warn(signOutError);}}
+    const code=e.code||"";
+    const friendly={
+      "auth/invalid-email":"Email address is invalid.",
+      "auth/weak-password":"Password is too weak. Use at least 6 characters.",
+      "auth/wrong-password":"Password is incorrect.",
+      "auth/invalid-credential":"Email or password is incorrect.",
+      "auth/network-request-failed":"Network error. Check your internet and try again.",
+      "PERMISSION_DENIED":"Realtime Database permission denied. Check the database Rules in Firebase Console."
+    };
+    err.textContent=friendly[code]||e.message||"Registration failed. Please try again.";
+  }finally{btn.disabled=false;btn.textContent="Register first";}
 }
 async function submitLogin(){
-  const err=document.getElementById("loginErr"),email=document.getElementById("loginEmail").value.trim(),pass=document.getElementById("loginPass").value;
+  const err=document.getElementById("loginErr"),email=document.getElementById("loginEmail").value.trim().toLowerCase(),pass=document.getElementById("loginPass").value;
+  if(!auth||!db){err.textContent="Firebase is not ready. Reload the page and check your connection.";return;}
   if(!firebaseConfigured){err.textContent="Firebase config missing. Add your Firebase Web App config in index.html.";return;}
   if(!email||!pass){err.textContent="Enter staff email and password.";return;}
   try{
@@ -346,7 +384,8 @@ async function placeOrder(){
   if(!db){alert("Firebase is not configured. Add your Firebase Web App config first.");return;}
   if(!Object.keys(cart).length)return;
   const table=document.getElementById("tableInput").value.trim()||"05";
-  const items=Object.entries(cart).map(([id,q])=>{const m=menu.find(x=>String(x.id)===String(id));return {name:m.name,qty:q,price:m.price};});
+  const items=Object.entries(cart).map(([id,q])=>{const m=menu.find(x=>String(x.id)===String(id));return m?{name:m.name,qty:q,price:m.price}:null;});
+  if(items.some(x=>!x)){alert("A cart item is no longer available. Refresh the menu and try again.");return;}
   const order={table,items,total:total(),payment:document.getElementById("paymentMethod").value,status:"New",createdAt:Date.now(),createdMs:Date.now()};
   try{
     const ref=await db.collection("orders").add(order);
