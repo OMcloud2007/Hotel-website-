@@ -223,6 +223,32 @@ const money=n=>"₹"+Number(n).toLocaleString("en-IN");
 function save(){ /* Firestore writes happen in each action; no localStorage persistence. */ }
 function setError(message){const el=document.getElementById("firebaseNotice");if(el)el.textContent=message||"";}
 function staffRole(){return role;}
+function normalizeStaffRole(record){
+  if(!record || typeof record!=="object") return "";
+  // Accept the normal string field and the common capitalized/nested forms
+  // sometimes created while editing records in the Firebase console.
+  const candidates=[record.role,record.Role,record.accessRole,record.access_role];
+  for(const candidate of candidates){
+    if(typeof candidate==="string"){
+      const value=candidate.trim().toLowerCase();
+      if(value==="owner"||value==="kitchen"||value==="pending") return value;
+    }
+    if(candidate && typeof candidate==="object"){
+      for(const key of ["role","Role","value","Value"]){
+        const value=candidate[key];
+        if(typeof value==="string"){
+          const normalized=value.trim().toLowerCase();
+          if(normalized==="owner"||normalized==="kitchen"||normalized==="pending") return normalized;
+        }
+      }
+    }
+  }
+  return "";
+}
+async function readStaffRecord(uid){
+  const snap=await firebase.database().ref("staff/"+uid).once("value");
+  return snap.exists()?snap.val():null;
+}
 function canOpen(id){return role==="owner"||(role==="kitchen"&&id==="kitchen");}
 function updateAuthUI(){let b=document.getElementById("logoutBtn");b.style.display=role?"inline-block":"none";b.textContent="Logout ("+(role==="owner"?"Owner":"Kitchen")+")";}
 function openLogin(id){
@@ -286,45 +312,43 @@ async function registerStaff(){
     err.textContent=friendly[code]||e.message||"Registration failed. Please try again.";
   }finally{btn.disabled=false;btn.textContent="Register first";}
 }
-async function readStaffRecord(uid){
-  // Read the exact Realtime Database path used by Firebase: staff/<Auth UID>.
-  // This avoids relying on the Firestore-compatibility adapter for staff access checks.
-  const snap=await firebase.database().ref("staff").child(uid).once("value");
-  return snap.exists()?snap.val():null;
-}
 async function submitLogin(){
   const err=document.getElementById("loginErr"),email=document.getElementById("loginEmail").value.trim().toLowerCase(),pass=document.getElementById("loginPass").value;
-  if(!auth||!db){err.textContent="Firebase is not ready. Reload the page and check your connection.";return;}
-  if(!firebaseConfigured){err.textContent="Firebase config missing. Add your Firebase Web App config in index.html.";return;}
+  if(!auth||!db||!firebaseConfigured){err.textContent="Firebase is not ready. Check configuration and reload.";return;}
   if(!email||!pass){err.textContent="Enter staff email and password.";return;}
-  const loginBtn=document.getElementById("loginSubmitBtn");
-  loginBtn.disabled=true;loginBtn.textContent="Checking…";err.textContent="";
+  const btn=document.getElementById("loginSubmitBtn");btn.disabled=true;btn.textContent="Checking…";err.textContent="";
   try{
     const credential=await auth.signInWithEmailAndPassword(email,pass);
     const uid=credential.user.uid;
-    const staffData=await readStaffRecord(uid);
-    const staffRoleValue=String(staffData?.role||"").trim().toLowerCase();
-    if(!staffData||!["owner","kitchen"].includes(staffRoleValue)){
-      const pending=staffRoleValue==="pending";
+    let record=null;
+    try{record=await readStaffRecord(uid);}catch(readError){
       await auth.signOut();
-      err.textContent=pending
-        ?"Your registration is waiting for owner approval."
-        :"No approved staff role was found for this signed-in account (UID: "+uid+"). In Firebase, open staff → this exact UID → set role value to owner, then reload and log in again.";
+      err.textContent="Firebase staff read failed: "+(readError.code||readError.message)+". Check Realtime Database Rules allow signed-in staff records to be read.";
       return;
     }
-    role=staffRoleValue;
-    if(pendingPanel==="owner"&&role!=="owner"){await auth.signOut();role="";err.textContent="Owner access required. This account's role is "+role+".";return;}
-    if(pendingPanel==="kitchen"&&!["owner","kitchen"].includes(role)){await auth.signOut();role="";err.textContent="Kitchen access required.";return;}
-    updateAuthUI();const go=pendingPanel;closeLogin();showPanel(go);
-  }catch(e){err.textContent=e.message||"Login failed.";}
-  finally{loginBtn.disabled=false;loginBtn.textContent="Login";}
+    const approvedRole=normalizeStaffRole(record);
+    if(!approvedRole||approvedRole==="pending"){
+      await auth.signOut();
+      err.textContent=record?"Staff record found, but no approved role was recognized. In staff/"+uid+" set the field role to the text value owner (lowercase), not an object.":"No staff record found for UID "+uid+". Add staff/"+uid+" with role: owner in Realtime Database.";
+      return;
+    }
+    if(pendingPanel==="owner"&&approvedRole!=="owner"){
+      await auth.signOut();err.textContent="This account has kitchen access, not owner access.";return;
+    }
+    if(pendingPanel==="kitchen"&&!['owner','kitchen'].includes(approvedRole)){
+      await auth.signOut();err.textContent="Kitchen access required.";return;
+    }
+    role=approvedRole;updateAuthUI();const go=pendingPanel;closeLogin();showPanel(go);
+  }catch(e){
+    err.textContent=({"auth/invalid-credential":"Email or password is incorrect.","auth/wrong-password":"Email or password is incorrect.","auth/user-not-found":"No account exists for this email. Register first.","auth/network-request-failed":"Network error. Check internet and retry."})[e.code]||e.message||"Login failed.";
+  }finally{btn.disabled=false;btn.textContent="Login";}
 }
 async function logout(){if(auth)await auth.signOut();role="";updateAuthUI();showPanel("customer");}
 if(auth){
   auth.onAuthStateChanged(async user=>{
     role="";
     if(user){
-      try{const staffData=await readStaffRecord(user.uid);role=String(staffData?.role||"").trim().toLowerCase();}catch(e){console.error("Staff role lookup failed:",e);}
+      try{const record=await readStaffRecord(user.uid);role=normalizeStaffRole(record);}catch(e){console.error("Staff role read failed",e);setError("Could not read staff access from Realtime Database: "+(e.code||e.message));}
     }
     updateAuthUI();
     if(role)startStaffRealtime();else{staffUnsubscribers.forEach(fn=>fn());staffUnsubscribers=[];orders=[];}
